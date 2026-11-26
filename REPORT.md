@@ -1,6 +1,6 @@
 # Lab 14 — Observability: incidents, alerts, SLOs and logs
 
-**Student:** <Suleimenov Dinmukhamed>
+**Student:** пSuleimenov Dinmukhamed
 **Variant:** A
 **Repository:** lab14-incidents
 
