@@ -567,19 +567,24 @@ Logs tell *what* happened inside a service (the error message, the card); a trac
 
 ## Task 5 — The dashboard, as code
 
-Dashboard **ShopLab — RED**, file `dashboards/shoplab.json`.
+Dashboard **ShopLab — RED** is stored in git as [`dashboards/shoplab.json`](dashboards/shoplab.json)
+and provisioned by Grafana from `monitoring/grafana/dashboards/provider.yml`
+(folder `lab14`, path `/var/lib/grafana/dashboards`).
 
 | Panel | Query | Unit |
 |---|---|---|
-| Rate by service/route | | req/s |
-| 5xx ratio by service | | percentunit |
-| p95 by route | | s |
-| Checkout burn rate (thresholds 14.4 and 6) | | — |
-| Errors in logs (Loki) | | — |
+| Rate by service / route | `sum by (job, route) (rate(http_requests_total[5m]))` | req/s, min 0 |
+| 5xx ratio by service | `(sum by (job) (rate(http_requests_total{status=~"5.."}[5m])) or sum by (job) (rate(http_requests_total[5m])) * 0) / sum by (job) (rate(http_requests_total[5m]))` — threshold line at 2 % | percentunit, min 0 |
+| p95 latency by route | `histogram_quantile(0.95, sum by (job, route, le) (rate(http_request_duration_seconds_bucket[5m])))` | s, min 0 |
+| Checkout error budget: burn rate | `(checkout:error_ratio:rate5m or vector(0)) / 0.005`, same for `rate1h` and `rate6h` — threshold lines at **6** and **14.4** | none, min 0 |
+| Errors in logs (Loki) | `{service=~"shop|payments"} \| json \| level="ERROR"` | logs |
+
+(`or ... * 0` and `or vector(0)` show 0 instead of "No data" when there are no errors.)
 
 ![dashboard](screenshots/task5-dashboard.png)
 
 Proof that it loads by itself:
+
 ```bash
 docker compose down && docker compose up -d
 ```
@@ -590,7 +595,24 @@ docker compose down && docker compose up -d
 
 **Why keep dashboards in git instead of only in Grafana?**
 
+A dashboard that lives only in Grafana's database is lost when the container or the database is
+recreated, and nobody knows who changed a panel or why. In git the dashboard is code: it is
+versioned (history, diff, rollback), reviewed in pull requests together with the alerts and
+recording rules it depends on, and reproducible — the same JSON is provisioned on every laptop
+and in every environment (dev, staging, prod) with one `docker compose up`. If somebody breaks a
+panel during an incident, we restore it from git in a minute.
+
 **Who is each row of the dashboard for?**
+
+- **Top row — Rate, Errors, Duration (RED)** is for the **on-call engineer** and the service
+  teams: is traffic normal, which service returns errors, which route is slow. It answers "what
+  is broken and where" in the first minute of an incident.
+- **Bottom row, left — checkout burn rate** is for the **product owner / SRE and management**:
+  are we keeping the 99.5 % promise to customers, how fast the error budget burns, should we
+  freeze releases.
+- **Bottom row, right — errors in logs** is for the **developer who fixes it**: the actual error
+  messages ("currency KZT not supported…") that explain *why*, right next to the graphs that
+  show *when*.
 
 ---
 
