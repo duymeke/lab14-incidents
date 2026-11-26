@@ -7,12 +7,22 @@ groups:
         labels: { severity: page }
         annotations:
           summary: "{{ $labels.job }} is down"
+          runbook_url: "https://github.com/duymeke/lab14-incidents/blob/main/runbooks/target-down.md"
 
-      - alert: ErrorsDetected
-        expr: rate(http_requests_total{status=~"5.."}[1m]) > 0
+      # Replaces ErrorsDetected: a ratio per service, minimum traffic, for:
+      - alert: HighErrorRatio
+        expr: |
+          (
+            sum by (job) (rate(http_requests_total{status=~"5.."}[5m]))
+            / sum by (job) (rate(http_requests_total[5m]))
+          ) > 0.02
+          and
+          sum by (job) (rate(http_requests_total[5m])) > 0.1
+        for: 5m
         labels: { severity: page }
         annotations:
-          summary: "errors!!!"
+          summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of requests fail with 5xx (last 5m, threshold 2 %)"
+          runbook_url: "https://github.com/duymeke/lab14-incidents/blob/main/runbooks/high-error-ratio.md"
 
   - name: checkout-slo
     rules:

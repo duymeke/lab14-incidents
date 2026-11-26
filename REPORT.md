@@ -253,55 +253,201 @@ threshold, so the page comes late; a total outage (200×) would page within a fe
 
 ## Task 3 — The noisy alert
 
-### 3.1 Before (starter config)
+### 3.1 Before: the starter config
 
-| Time (UTC) | payments version |
+Starter alert and routing:
+
+```yaml
+- alert: ErrorsDetected
+  expr: rate(http_requests_total{status=~"5.."}[1m]) > 0
+  labels: { severity: page }
+  annotations:
+    summary: "errors!!!"
+```
+
+```yaml
+route:
+  receiver: everyone
+  group_by: ["..."]      # every label combination = its own notification
+  group_wait: 0s
+  group_interval: 10s
+  repeat_interval: 1m    # and again, every minute
+```
+
+Counting the notifications:
+
+```bash
+docker compose logs -t --no-log-prefix webhook > webhook-before.log
+awk '$1>="2026-11-26T14:36" && $1<"2026-11-26T14:51"' webhook-before.log | grep -c FIRING
+awk '$1>="2026-11-26T14:36" && $1<"2026-11-26T14:51"' webhook-before.log | grep -c RESOLVED
+awk '$1>="2026-11-26T14:51" && $1<"2026-11-26T15:06"' webhook-before.log | grep -c FIRING
+awk '$1>="2026-11-26T14:51" && $1<"2026-11-26T15:06"' webhook-before.log | grep -c RESOLVED
+awk '$1>="2026-11-26T14:51" && $1<"2026-11-26T15:06"' webhook-before.log \
+  | grep -o "'route': '[^']*', 'severity': '[^']*', 'status': '[^']*'" | sort | uniq -c
+```
+
+| Window (UTC) | payments | FIRING | RESOLVED | Total | Needed a human |
+|---|---|---|---|---|---|
+| 14:36–14:51 | 1.0.0 | 7 | 5 | 12 | 0 |
+| 14:51–15:06 | 1.1.0 | 31 | 6 | 37 | 1 |
+| **30 min** | | **38** | **11** | **49** | **1** |
+
+By route (1.1.0 window): 12 × `/api/checkout 502`, 12 × `/api/pay 500`, 13 × `/api/search 500`.
+
+![noisy alert in Prometheus](screenshots/task3-noisy.png)
+![webhook before](screenshots/task3-before.png)
+
+**Which notifications needed a human?** Only one: "payments fails for part of the checkouts"
+after the 1.1.0 deploy. Everything else was noise:
+
+- all 12 notifications on 1.0.0 and 13 on 1.1.0 are random 500s on `/api/search`
+  (~0.5 % of searches): the user just retries, there is nothing to fix;
+- the checkout 502 and the pay 500 are **the same incident** seen from two services,
+  but `group_by: ["..."]` made a separate notification for every label combination;
+- `repeat_interval: 1m` repeated the same still-firing alert every minute (12 times in 15 minutes);
+- `rate(...) > 0` with no `for:` fires on a single failed request and resolves a few
+  seconds later, so FIRING/RESOLVED flap all the time.
+
+**1 useful notification out of 49 (2 %).** That is why the on-call engineer muted the channel.
+
+### 3.2 The new alert (replaces ErrorsDetected)
+
+```yaml
+- alert: HighErrorRatio
+  expr: |
+    (
+      sum by (job) (rate(http_requests_total{status=~"5.."}[5m]))
+      / sum by (job) (rate(http_requests_total[5m]))
+    ) > 0.02
+    and
+    sum by (job) (rate(http_requests_total[5m])) > 0.1
+  for: 5m
+  labels: { severity: page }
+  annotations:
+    summary: "{{ $labels.job }}: {{ $value | humanizePercentage }} of requests fail with 5xx (last 5m, threshold 2 %)"
+    runbook_url: "https://github.com/duymeke/lab14-incidents/blob/main/runbooks/high-error-ratio.md"
+```
+
+| Requirement | How it is done |
 |---|---|
-| | 1.0.0 (15 min) |
-| | 1.1.0 (15 min) |
+| A ratio, not "any error" | 5xx rate / all requests rate, threshold 2 % |
+| A minimum of traffic | `and ... > 0.1` req/s — 1 error out of 2 requests is not "50 % errors" |
+| `for:` | `for: 5m` — a short spike does not page |
+| Per service | `sum by (job)` — one alert per service, not per route/status/instance |
+| Summary with the number | `{{ $value \| humanizePercentage }}`, e.g. "payments: 10.2 % of requests fail" |
+| `runbook_url` | [runbooks/high-error-ratio.md](runbooks/high-error-ratio.md) |
 
-```bash
-docker compose logs --since 30m webhook | grep -c FIRING
-docker compose logs --since 30m webhook | grep -c RESOLVED
-```
+Why 2 %: on 1.0.0 the shop has ~0.35 % errors (random search 500s) — silent;
+on 1.1.0 payments has ~10 % and the shop ~3 % — fires.
 
-Which notifications needed a human: <answer>
+`TargetDown` also got a `runbook_url` → [runbooks/target-down.md](runbooks/target-down.md).
 
-### 3.2 New alert (replaces ErrorsDetected)
-
-```yaml
-# paste from monitoring/rules.yml
-```
-
-### 3.3 New alertmanager.yml
+### 3.3 The new alertmanager.yml
 
 ```yaml
-# paste from monitoring/alertmanager.yml
+route:
+  receiver: everyone
+  group_by: [alertname, job]   # one notification per problem per service, not per label combination
+  group_wait: 30s              # wait a bit to collect related alerts into one message
+  group_interval: 5m           # new alerts in an existing group: at most every 5 minutes
+  repeat_interval: 4h          # remind about a still-firing alert every 4 hours, not every minute
+
+receivers:
+  - name: everyone
+    webhook_configs:
+      - url: http://webhook:8080/everyone
+        send_resolved: true
 ```
 
+Validation and reload:
+
 ```bash
+docker run --rm -v "$PWD/monitoring:/m" --entrypoint promtool prom/prometheus:v3.16.0 check rules /m/rules.yml
+# SUCCESS: 8 rules found
 docker run --rm -v "$PWD/monitoring:/m" --entrypoint amtool prom/alertmanager:v0.35.0 check-config /m/alertmanager.yml
+# SUCCESS
+curl -X POST localhost:9090/-/reload
 curl -X POST localhost:9093/-/reload
 ```
 
-### 3.4 Before / after
+### 3.4 After: the same scenario with the new alert and routing
 
-| | Before | After |
-|---|---|---|
-| FIRING notifications (30 min) | | |
-| RESOLVED notifications (30 min) | | |
-| Notifications that needed a human | | |
+| Time (UTC) | Event |
+|---|---|
+| 15:11 | new rules and routing applied, payments still on 1.1.0 |
+| 15:17:31 | payments rolled back to 1.0.0 |
+| 15:17:31–15:32:31 | payments 1.0.0 (15 min) |
 
-![webhook before](screenshots/task3-before.png)
+```bash
+docker compose logs -t --no-log-prefix webhook > webhook-after.log
+awk '$1>="2026-11-26T15:12:40" && $1<"2026-11-26T15:32:31"' webhook-after.log
+```
+
+(15:12:40 cuts off the two transitional `RESOLVED ErrorsDetected` sent when the old rule was removed.)
+
+```text
+15:13:07 [FIRING]   HighErrorRatio {job: payments} :: payments: 9.44% of requests fail with 5xx (last 5m, threshold 2 %)
+15:13:07 [FIRING]   HighErrorRatio {job: shop}     :: shop: 3.128% of requests fail with 5xx (last 5m, threshold 2 %)
+15:20:43 [FIRING]   CheckoutErrorBudgetSlowBurn {severity: ticket} :: Checkout burns the error budget 6.2x too fast (6h window)
+15:23:07 [RESOLVED] HighErrorRatio {job: shop}     :: shop: 2.039% ...
+15:23:07 [RESOLVED] HighErrorRatio {job: payments} :: payments: 2.022% ...
+15:25:43 [RESOLVED] CheckoutErrorBudgetSlowBurn {severity: ticket} :: ... 6.0x ...
+```
+
 ![webhook after](screenshots/task3-after.png)
+
+Note: the 1.1.0 part of the "after" run was shorter (~5 min, 15:12–15:17) because payments was
+rolled back at 15:17:31. With `repeat_interval: 4h` a longer run would not add any notifications —
+the firing alerts are not repeated — so the comparison stays valid.
+
+### 3.5 Before / after
+
+| | Before (starter) | After (new alert + routing) |
+|---|---|---|
+| Notifications while payments = 1.1.0 | 37 (31 FIRING + 6 RESOLVED) | 2 (2 FIRING) |
+| Notifications while payments = 1.0.0 | 12 (7 FIRING + 5 RESOLVED) | 4 (1 FIRING + 3 RESOLVED, all about the same incident ending) |
+| **Total** | **49** | **6** |
+| Noise from random /api/search 500s | 25 | **0** |
+| Repeats of the same alert | every 1 min | none (`repeat_interval: 4h`) |
+| Notifications that needed a human | 1 | 1 page (payments) + 1 ticket (SLO) |
+| Useful share | 2 % | ~67 % of FIRING (2 of 3) |
+| Summary text | `errors!!!` | `payments: 9.44% of requests fail with 5xx` |
+| Runbook link | — | yes |
+
+What is left to improve: `HighErrorRatio{job="shop"}` is a **symptom** of the payments failure
+(shop returns 502 because payments returns 500), so the same incident still produced two pages.
+An inhibition rule ("suppress shop errors while payments errors fire") would reduce it to one.
 
 ### Explain
 
 **What is alert fatigue and why is it dangerous?**
 
+Alert fatigue is what happens when people get so many alerts, most of them useless, that they
+stop reacting: they mute the channel, ignore the phone, or close notifications without reading.
+It is dangerous because the important alert arrives in the same channel as the noise and gets
+ignored too. Here 48 of 49 notifications were noise, so the one real incident (customers can't
+pay) would have been missed. A noisy alert is worse than no alert: it trains people to ignore
+the monitoring system.
+
 **What makes an alert actionable?**
 
+- It describes a **user-visible problem** (failed checkouts, a burning error budget),
+  not just "something happened".
+- It fires only when **a human must do something now** (or soon, for a ticket).
+- It is **precise**: a ratio with a threshold, a minimum of traffic and a `for:`,
+  so it doesn't fire on one random error and doesn't flap.
+- It says **what and how bad** in the summary (which service, which number),
+  and has a **runbook** that tells you what to check and how to mitigate.
+- It arrives **once per problem**, grouped, and repeats only after hours, not every minute.
+
 **Why does a single 500 on /api/search not deserve a page?**
+
+One failed search out of thousands is within normal behaviour: ~0.5 % random errors,
+and the user simply searches again. Nobody is hurt, nothing is broken, and no human action
+would help — by the time someone wakes up, the error is long gone. A page means "wake up and
+fix it now", so it must be reserved for problems that hurt users and need action. If the share
+of search errors grew (e.g. above 2 % for 5 minutes) or the search SLO were at risk, that would
+be worth an alert — a single error is not.
 
 ---
 
@@ -309,47 +455,113 @@ curl -X POST localhost:9093/-/reload
 
 ### 4.1 A failing checkout from the logs
 
+Failing checkouts in the shop (payments 1.1.0):
+
 ```logql
 {service="shop"} | json | status=502
 ```
 
-request_id: `<id>`
+199 failed checkouts in the last hour; all of them have `card=unionpay` and `upstream_status=500`.
+Picked request_id: **`bc90dc6c781b46bf`** (15:17:12 UTC).
+
+All lines of this request from both services with one query:
 
 ```logql
-{service=~"shop|payments"} |= "<id>"
+{service=~"shop|payments"} |= "bc90dc6c781b46bf"
 ```
 
-![one request, two services](screenshots/task4-request.png)
+| Service | Line | Meaning |
+|---|---|---|
+| payments 1.1.0 | `ERROR currency KZT not supported by the new unionpay client` | the root cause |
+| payments 1.1.0 | `request` POST /api/pay → **500**, card=unionpay | payments fails |
+| shop 1.0.0 | `request` POST /api/checkout → **502**, upstream_status=500 | the customer sees "payment failed" |
+
+![one request across two services](screenshots/task4-request.png)
 
 ### 4.2 My own request
 
 ```bash
-curl -si -X POST localhost:8000/api/checkout -H 'X-Request-ID: lab-<name>-1' \
+curl -si -X POST localhost:8000/api/checkout -H 'X-Request-ID: lab-duymeke-1' \
   -H 'Content-Type: application/json' \
   -d '{"card":"unionpay","amount":1000,"card_number":"4000000000000000"}'
 ```
 
+The response is `200 {"order":"accepted"}` (payments was back on 1.0.0) and carries the header
+`X-Request-ID: lab-duymeke-1`.
+
+![curl](screenshots/task4-curl.png)
+
 ```logql
-{service=~"shop|payments"} |= "lab-<name>-1"
+{service=~"shop|payments"} |= "lab-duymeke-1"
 ```
 
-![my request](screenshots/task4-my-request.png)
+Two lines with the same ID: shop `/api/checkout` 200 and payments `/api/pay` 200.
+
+![my request in Loki](screenshots/task4-my-request.png)
 
 ### 4.3 Where the ID is passed on
 
 ```python
-# the lines from app.py
+# 1. start(): take the ID from the incoming request, or create a new one
+g.request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:16]
+
+# 2. checkout(): pass the same ID on to payments
+req = urllib.request.Request(f"{PAYMENTS_URL}/api/pay", data=json.dumps(order).encode(),
+                             headers={"Content-Type": "application/json",
+                                      "X-Request-ID": g.request_id})  # pass it on!
+
+# 3. observe(): return it to the client and write it into every log line
+response.headers["X-Request-ID"] = g.request_id
+log.log(level, "request", extra={"fields": {"request_id": g.request_id, ...}})
 ```
 
-What would break without it:
+**What would break without line 2:** payments would not receive the header, so its `start()`
+would generate a new random ID. The shop line and the payments lines of the same checkout
+would have **different** request_ids. The query `|= "bc90dc6c781b46bf"` would find only the shop
+line (502, upstream_status=500) — we would see *that* payments failed, but not *why*.
+To find the payments error we would have to guess by timestamps and card type, which does not
+work with several requests per second. The customer's screenshot with the X-Request-ID would
+lead only halfway.
 
-### 4.4 Why `service` is a label and `request_id` is not
+### 4.4 Why `service` is a Loki label but `request_id` is not
+
+Loki indexes only **labels**: every unique combination of labels is a separate **stream** with its
+own index entry and chunks. `service` has a handful of values (shop, payments, traffic, …), so it
+creates a few streams — cheap, and perfect for selecting *which* logs to read.
+
+`request_id` is unique for **every request** (~3 per second here, millions per day in production).
+As a label it would create a new stream for every request: the index would explode
+(high cardinality), chunks would be tiny, ingestion and queries would get slow, and Loki would
+start rejecting streams over its limits. So `request_id` stays inside the log line and is found
+at query time with a line filter (`|= "…"`) or `| json`. Rule: labels for *where* to look
+(low cardinality), content for *what* to find (high cardinality).
 
 ### Explain
 
 **How does a request_id turn logs from two services into one story?**
 
+Each service only knows its own part: the shop knows that the checkout failed with 502,
+payments knows that it failed with 500 because of KZT and unionpay. Without a common key these
+are just unrelated lines among thousands. The request_id is created once at the entry point,
+passed in the `X-Request-ID` header to every downstream call, written into every log line and
+returned to the client. Then one query by this ID collects all lines of that single request from
+all services in time order: the customer's "payment failed" → shop 502 → payments 500 →
+"currency KZT not supported". The support ticket, the shop and payments become one story.
+
 **What would a trace add to it?**
+
+A trace (OpenTelemetry + Tempo/Jaeger) uses the same idea (a trace ID propagated in headers) but
+records **spans**: the start, end and duration of each operation, and the parent → child relation
+between them. It adds:
+
+- a **waterfall** of the whole call tree: what called what and in which order;
+- **where the time went**: e.g. 70 ms total, 60 ms of it in payments;
+- automatic propagation by instrumented libraries, without a hand-written header in every call;
+- links from metrics and logs to traces (exemplars, trace_id in logs), and sampling to keep it cheap.
+
+Logs tell *what* happened inside a service (the error message, the card); a trace shows the
+*structure and timing* of the request across services. Together they answer both
+"what failed" and "where and how long".
 
 ---
 
