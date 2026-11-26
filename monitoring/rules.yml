@@ -13,3 +13,44 @@ groups:
         labels: { severity: page }
         annotations:
           summary: "errors!!!"
+
+  - name: checkout-slo
+    rules:
+      - record: checkout:error_ratio:rate5m
+        expr: |
+          sum(rate(http_requests_total{job="shop",route="/api/checkout",status=~"5.."}[5m]))
+          / sum(rate(http_requests_total{job="shop",route="/api/checkout"}[5m]))
+      - record: checkout:error_ratio:rate30m
+        expr: |
+          sum(rate(http_requests_total{job="shop",route="/api/checkout",status=~"5.."}[30m]))
+          / sum(rate(http_requests_total{job="shop",route="/api/checkout"}[30m]))
+      - record: checkout:error_ratio:rate1h
+        expr: |
+          sum(rate(http_requests_total{job="shop",route="/api/checkout",status=~"5.."}[1h]))
+          / sum(rate(http_requests_total{job="shop",route="/api/checkout"}[1h]))
+      - record: checkout:error_ratio:rate6h
+        expr: |
+          sum(rate(http_requests_total{job="shop",route="/api/checkout",status=~"5.."}[6h]))
+          / sum(rate(http_requests_total{job="shop",route="/api/checkout"}[6h]))
+
+      - alert: CheckoutErrorBudgetFastBurn
+        expr: |
+          checkout:error_ratio:rate1h / 0.005 > 14.4
+          and
+          checkout:error_ratio:rate5m / 0.005 > 14.4
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: "Checkout burns the error budget {{ $value | printf \"%.1f\" }}x too fast (1h window), budget gone in < 2 days"
+          runbook_url: "https://github.com/duymeke/lab14-incidents/blob/main/runbooks/checkout-slo.md"
+
+      - alert: CheckoutErrorBudgetSlowBurn
+        expr: |
+          checkout:error_ratio:rate6h / 0.005 > 6
+          and
+          checkout:error_ratio:rate30m / 0.005 > 6
+        for: 5m
+        labels: { severity: ticket }
+        annotations:
+          summary: "Checkout burns the error budget {{ $value | printf \"%.1f\" }}x too fast (6h window), budget gone in < 5 days"
+          runbook_url: "https://github.com/duymeke/lab14-incidents/blob/main/runbooks/checkout-slo.md"
