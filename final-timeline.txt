@@ -1,0 +1,17 @@
+DEPLOY 1.1.0:   15:52:30
+ Container shoplab-payments-1  Recreate
+ Container shoplab-payments-1  Recreated
+ Container shoplab-payments-1  Starting
+ Container shoplab-payments-1  Started
+STOP payments:  16:07:32
+ Container shoplab-payments-1  Stopping
+ Container shoplab-payments-1  Stopped
+START payments: 16:09:34
+ Container shoplab-payments-1  Starting
+ Container shoplab-payments-1  Started
+ROLLBACK 1.0.0: 16:14:34
+ Container shoplab-payments-1  Recreate
+ Container shoplab-payments-1  Recreated
+ Container shoplab-payments-1  Starting
+ Container shoplab-payments-1  Started
+DONE:           16:14:36
